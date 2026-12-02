@@ -1,0 +1,335 @@
+<!doctype html>
+<!--
+PROTOTYPE — throwaway. Question: can the phone hear me over headphone music and is pitch-matching fun?
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>TrueKareoke prototype</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;background:#0d0f14;color:#e8eaf0;font:16px/1.4 system-ui,-apple-system,sans-serif;overflow-x:hidden}
+body{padding:12px;max-width:640px;margin:0 auto}
+h1{font-size:18px;margin:0 0 8px}
+details{background:#171a22;border-radius:10px;padding:10px 12px;margin:8px 0}
+summary{cursor:pointer;font-weight:600}
+label{display:block;margin:10px 0 2px;font-size:14px;color:#aab}
+input[type=file],textarea,input[type=range]{width:100%}
+textarea{height:80px;background:#0d0f14;color:#e8eaf0;border:1px solid #333;border-radius:6px;font:12px monospace}
+.row{display:flex;gap:8px;margin:10px 0}
+button{flex:1;font-size:18px;font-weight:700;padding:16px 8px;border:0;border-radius:12px;color:#fff;background:#3a6df0}
+button.demo{background:#7a4cf0}
+button.stop{background:#c0392b}
+button:disabled{opacity:.35}
+#msg{color:#ff9b6b;min-height:1.2em;font-size:14px;margin:4px 0}
+#stage{display:none}
+#lyrics{text-align:center;padding:8px 0;min-height:150px}
+#lyrics div{overflow-wrap:anywhere}
+#lprev{font-size:16px;opacity:.3;min-height:22px}
+#lcur{font-size:28px;font-weight:800;color:#ffd84d;margin:8px 0;min-height:70px}
+#lnext{font-size:18px;opacity:.55;min-height:26px}
+canvas{width:100%;height:170px;background:#121620;border-radius:10px;display:block}
+.legend{font-size:11px;color:#8a90a0;margin:4px 0}
+#hud{display:flex;justify-content:space-between;font-size:22px;font-weight:800;margin:8px 0}
+#streak{color:#4cd964}
+#dbg{font:11px monospace;color:#8a90a0;white-space:pre-wrap;overflow-wrap:anywhere}
+#results{display:none}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:4px 3px;border-bottom:1px solid #2a2f3a;text-align:right}
+td:first-child,th:first-child{text-align:left;overflow-wrap:anywhere}
+.big{font-size:40px;font-weight:800;text-align:center}
+</style>
+</head>
+<body>
+<h1>TrueKareoke — sing-along prototype</h1>
+
+<details open>
+<summary>Song</summary>
+<label>Audio file (mp3/m4a/wav)</label>
+<input type="file" id="audioFile" accept="audio/*">
+<label>.lrc file</label>
+<input type="file" id="lrcFile" accept=".lrc,.txt,text/plain">
+<label>...or paste LRC text</label>
+<textarea id="lrcText" placeholder="[00:05.00] first line&#10;[00:09.50] second line"></textarea>
+</details>
+
+<details>
+<summary>Settings</summary>
+<label>Mic gate (RMS) <span id="thrV"></span></label>
+<input type="range" id="thr" min="1" max="100" value="12">
+<label>Tolerance (cents) <span id="tolV"></span></label>
+<input type="range" id="tol" min="25" max="100" value="50">
+<label>Latency offset (ms) <span id="latV"></span></label>
+<input type="range" id="lat" min="0" max="400" step="10" value="100">
+</details>
+
+<div class="row">
+  <button class="demo" id="btnDemo">Start demo</button>
+  <button id="btnFile">Start my song</button>
+</div>
+<div class="row"><button class="stop" id="btnStop" disabled>Stop</button></div>
+<div id="msg"></div>
+
+<div id="stage">
+  <div id="lyrics"><div id="lprev"></div><div id="lcur"></div><div id="lnext"></div></div>
+  <canvas id="lane"></canvas>
+  <div class="legend">grey = track pitch (rough — works best on vocal-forward songs; exact in demo) · green = you hitting · orange = you off. Y axis = note letter, octave ignored.</div>
+  <div id="hud"><span>Score <span id="score">0</span></span><span id="streak">streak 0</span></div>
+  <div id="dbg"></div>
+</div>
+
+<div id="results" class="card">
+  <h2>Results</h2>
+  <div class="big" id="rTotal"></div>
+  <p id="rSum" style="text-align:center"></p>
+  <table id="rTable"></table>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const NN = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const midiOf = hz => 69 + 12 * Math.log2(hz / 440);
+const hzOf = m => 440 * Math.pow(2, (m - 69) / 12);
+const noteName = m => { const r = Math.round(m); return NN[((r % 12) + 12) % 12] + (Math.floor(r / 12) - 1); };
+const wrapCents = c => (((c + 600) % 1200) + 1200) % 1200 - 600;
+const msg = t => { $('msg').textContent = t || ''; };
+
+// ---- settings labels
+[['thr', v => (v / 1000).toFixed(3)], ['tol', v => v + '¢'], ['lat', v => v + ' ms']].forEach(([id, f]) => {
+  const upd = () => $(id + 'V').textContent = f($(id).value);
+  $(id).addEventListener('input', upd); upd();
+});
+
+// ---- LRC
+function parseLRC(text) {
+  const out = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const stamps = [...raw.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    if (!stamps.length) continue; // metadata tags like [ar:..] have no mm:ss
+    const lyric = raw.replace(/\[[^\]]*\]/g, '').replace(/<[^>]*>/g, '').trim();
+    for (const s of stamps) out.push({ t: (+s[1]) * 60 + parseFloat(s[2]), text: lyric });
+  }
+  out.sort((a, b) => a.t - b.t);
+  return out;
+}
+$('lrcFile').onchange = async e => { const f = e.target.files[0]; if (f) $('lrcText').value = await f.text(); };
+
+// ---- YIN pitch detector
+const YW = 1024, yd = new Float32Array(YW + 1);
+function yin(buf, sr) {
+  const tmax = Math.min(YW - 1, Math.floor(sr / 70)), tmin = Math.max(2, Math.floor(sr / 1000));
+  let run = 0; yd[0] = 1;
+  for (let t = 1; t <= tmax; t++) {
+    let s = 0;
+    for (let j = 0; j < YW; j++) { const x = buf[j] - buf[j + t]; s += x * x; }
+    run += s; yd[t] = run > 0 ? s * t / run : 1;
+  }
+  let t = tmin;
+  while (t <= tmax) {
+    if (yd[t] < 0.15) { while (t + 1 <= tmax && yd[t + 1] < yd[t]) t++; break; }
+    t++;
+  }
+  if (t > tmax) {
+    let m = tmin; for (let i = tmin; i <= tmax; i++) if (yd[i] < yd[m]) m = i;
+    if (yd[m] > 0.3) return null; t = m;
+  }
+  const a = yd[t - 1], b = yd[t], c = t + 1 <= tmax ? yd[t + 1] : b, den = a + c - 2 * b;
+  const hz = sr / (t + (den ? (a - c) / (2 * den) : 0));
+  return hz >= 70 && hz <= 1000 ? hz : null;
+}
+function makeTracker(an) { return { an, buf: new Float32Array(an.fftSize), hist: [], miss: 0 }; }
+function track(tr, gate, sr) {
+  tr.an.getFloatTimeDomainData(tr.buf);
+  let s = 0; for (let i = 0; i < tr.buf.length; i++) s += tr.buf[i] * tr.buf[i];
+  const rms = Math.sqrt(s / tr.buf.length);
+  const hz = rms >= gate ? yin(tr.buf, sr) : null;
+  if (hz) { tr.hist.push(midiOf(hz)); if (tr.hist.length > 5) tr.hist.shift(); tr.miss = 0; }
+  else if (++tr.miss >= 3) tr.hist = [];
+  let midi = null;
+  if (hz && tr.hist.length) { const q = tr.hist.slice().sort((a, b) => a - b); midi = q[q.length >> 1]; }
+  return { rms, midi };
+}
+
+// ---- demo song (original melody; notes as [midi, seconds])
+function buildDemo() {
+  const P = [
+    ['la la la, sing it with me', [[60,.5],[62,.5],[64,.8],[62,.5],[60,.5],[57,.5],[59,.5],[60,1]]],
+    ['na na na, hear the melody', [[64,.5],[65,.5],[67,.8],[65,.5],[64,.5],[62,.5],[60,.5],[62,1]]],
+    ['mm mm mm, humming in the night', [[57,.6],[60,.6],[64,.6],[60,.6],[62,.6],[59,.6],[57,1.2]]],
+    ['oh oh oh, up and over high', [[60,.4],[64,.4],[67,.8],[69,.8],[67,.4],[64,.4],[62,.5],[60,1]]],
+    ['la la la, hold it to the end', [[69,.5],[67,.5],[64,.8],[62,.5],[64,.5],[60,.5],[57,.5],[60,1.5]]],
+    ['la la la, one more time with me', [[64,.5],[62,.5],[60,.8],[62,.5],[64,.5],[67,.5],[64,.5],[60,1.5]]],
+  ];
+  let t = 2; const notes = [], lrc = [];
+  for (const [text, ns] of P) {
+    lrc.push('[' + String(Math.floor(t / 60)).padStart(2, '0') + ':' + (t % 60).toFixed(2).padStart(5, '0') + '] ' + text);
+    for (const [m, d] of ns) { notes.push({ s: t, e: t + d, m }); t += d; }
+    t += 1.5;
+  }
+  return { notes, lrc: lrc.join('\n'), duration: t };
+}
+
+// ---- session
+let S = null;
+
+async function start(mode) {
+  msg(''); $('results').style.display = 'none';
+  if (S) return;
+  let lrcSrc, audioUrl, demo;
+  if (mode === 'demo') { demo = buildDemo(); lrcSrc = demo.lrc; }
+  else {
+    const f = $('audioFile').files[0];
+    if (!f) return msg('Pick an audio file first (or use the demo).');
+    audioUrl = URL.createObjectURL(f); lrcSrc = $('lrcText').value;
+  }
+  const lines = parseLRC(lrcSrc);
+  if (!lines.length) return msg('No LRC lines found (need [mm:ss.xx] text).');
+  lines.forEach((l, i) => {
+    l.end = i + 1 < lines.length ? lines[i + 1].t : l.t + 5;
+    l.rest = !l.text; l.frames = l.voiced = l.cmp = l.hit = 0;
+  });
+
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume(); // within the tap gesture for iOS
+  // File mode: start playback synchronously inside the tap (iOS blocks play() after an await).
+  let a, src, playP;
+  if (!demo) {
+    a = new Audio(); a.src = audioUrl; a.playsInline = true; a.setAttribute('playsinline', '');
+    src = ctx.createMediaElementSource(a);
+    playP = a.play();
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) { if (a) a.pause(); ctx.close(); return msg('Mic failed: ' + (e.message || e.name) + ' (needs https or localhost + permission)'); }
+  await ctx.resume();
+
+  const micAn = ctx.createAnalyser(); micAn.fftSize = 2048;
+  ctx.createMediaStreamSource(stream).connect(micAn); // NOT connected to output (no feedback)
+  S = { ctx, stream, mic: makeTracker(micAn), lines, hist: [], trail: [], last: 0, idx: -2,
+        points: 0, streak: 0, best: 0, ended: false };
+
+  if (demo) {
+    const t0 = ctx.currentTime + 0.3;
+    for (const n of demo.notes) {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'triangle'; o.frequency.value = hzOf(n.m);
+      g.gain.setValueAtTime(0, t0 + n.s);
+      g.gain.linearRampToValueAtTime(0.22, t0 + n.s + 0.04);
+      g.gain.setValueAtTime(0.22, t0 + n.e - 0.06);
+      g.gain.linearRampToValueAtTime(0, t0 + n.e);
+      o.connect(g).connect(ctx.destination); o.start(t0 + n.s); o.stop(t0 + n.e + 0.05);
+    }
+    S.duration = demo.duration;
+    S.time = () => ctx.currentTime - t0;
+    S.refAt = t => { const n = demo.notes.find(n => t >= n.s && t < n.e); return n ? n.m : null; };
+  } else {
+    a.onerror = () => { msg('Could not decode/play that audio file.'); finish(); };
+    a.onended = () => finish();
+    const musAn = ctx.createAnalyser(); musAn.fftSize = 2048;
+    src.connect(musAn); musAn.connect(ctx.destination);
+    S.mus = makeTracker(musAn); S.audio = a; S.duration = 1e9;
+    S.time = () => a.currentTime;
+    try { await playP; } catch (e) { msg('Audio play failed: ' + e.message); finish(); return; }
+  }
+
+  $('stage').style.display = 'block';
+  $('btnStop').disabled = false; $('btnDemo').disabled = $('btnFile').disabled = true;
+  const cv = $('lane'), dpr = window.devicePixelRatio || 1;
+  cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+  $('score').textContent = '0'; $('streak').textContent = 'streak 0';
+  S.raf = requestAnimationFrame(loop);
+}
+
+function lineIdx(t) { let k = -1; for (let i = 0; i < S.lines.length; i++) if (S.lines[i].t <= t) k = i; else break; return k; }
+
+function loop() {
+  if (!S) return;
+  S.raf = requestAnimationFrame(loop);
+  const now = performance.now();
+  if (now - S.last < 30) return; S.last = now;
+  const t = S.time(), sr = S.ctx.sampleRate;
+  if (S.refAt && t > S.duration) return finish();
+
+  const m = track(S.mic, +$('thr').value / 1000, sr);
+  const ref = S.refAt ? S.refAt(t) : track(S.mus, 0.01, sr).midi;
+  S.hist.push([now, ref]); while (S.hist.length > 120) S.hist.shift();
+  const target = now - +$('lat').value;
+  let refCmp = null;
+  for (let i = S.hist.length - 1; i >= 0; i--) if (S.hist[i][0] <= target) { refCmp = S.hist[i][1]; break; }
+
+  const voiced = m.midi != null;
+  let diff = null, hit = false;
+  if (voiced && refCmp != null) { diff = wrapCents((m.midi - refCmp) * 100); hit = Math.abs(diff) <= +$('tol').value; }
+  if (refCmp != null) { if (hit) { S.streak++; S.points += 1 + Math.floor(S.streak / 15); S.best = Math.max(S.best, S.streak); } else S.streak = 0; }
+
+  const idx = lineIdx(t);
+  if (idx >= 0 && !S.lines[idx].rest && t < S.lines[idx].end) {
+    const L = S.lines[idx]; L.frames++;
+    if (voiced) L.voiced++;
+    if (voiced && refCmp != null) { L.cmp++; if (hit) L.hit++; }
+  }
+  if (idx !== S.idx) { S.idx = idx; showLyrics(idx); }
+
+  S.trail.push({ t: now, r: ref, s: m.midi, hit });
+  while (S.trail.length && S.trail[0].t < now - 5200) S.trail.shift();
+  draw(now);
+  $('score').textContent = S.points; $('streak').textContent = 'streak ' + S.streak;
+  $('dbg').textContent =
+    'mic   ' + (voiced ? hzOf(m.midi).toFixed(1) + ' Hz ' + noteName(m.midi) : '--') +
+    '\ntrack ' + (ref != null ? hzOf(ref).toFixed(1) + ' Hz ' + noteName(ref) : '--') +
+    '\ndiff  ' + (diff != null ? diff.toFixed(0) + ' cents ' + (hit ? 'HIT' : 'miss') : '--') +
+    '\nrms   ' + m.rms.toFixed(4) + '   t=' + t.toFixed(1) + 's';
+}
+
+function showLyrics(i) {
+  const L = S.lines, g = k => (L[k] && L[k].text) || (L[k] ? '♪' : '');
+  $('lprev').textContent = g(i - 1); $('lcur').textContent = i >= 0 ? g(i) : 'Get ready...'; $('lnext').textContent = g(i + 1);
+}
+
+function draw(now) {
+  const cv = $('lane'), c = cv.getContext('2d'), W = cv.width, H = cv.height, dpr = W / cv.clientWidth;
+  c.fillStyle = '#121620'; c.fillRect(0, 0, W, H);
+  const y = m => H - 8 * dpr - (((m % 12) + 12) % 12) / 12 * (H - 16 * dpr);
+  c.font = 9 * dpr + 'px monospace'; c.fillStyle = '#3a4050'; c.strokeStyle = '#1f2431'; c.lineWidth = 1;
+  for (let k = 0; k < 12; k++) { c.beginPath(); c.moveTo(0, y(k)); c.lineTo(W, y(k)); c.stroke(); c.fillText(NN[k], 2, y(k) - 2); }
+  c.strokeStyle = '#e8eaf0'; c.beginPath(); c.moveTo(W - 2, 0); c.lineTo(W - 2, H); c.stroke();
+  const x = t => W - (now - t) / 5000 * W;
+  for (const p of S.trail) {
+    if (p.r != null) { c.fillStyle = '#7d8494'; c.fillRect(x(p.t) - 2 * dpr, y(p.r) - 4 * dpr, 4 * dpr, 8 * dpr); }
+  }
+  for (const p of S.trail) {
+    if (p.s != null) { c.fillStyle = p.hit ? '#4cd964' : '#ff9b3d'; c.beginPath(); c.arc(x(p.t), y(p.s), 3.5 * dpr, 0, 7); c.fill(); }
+  }
+}
+
+function finish() {
+  if (!S || S.ended) return; S.ended = true;
+  const s = S; cancelAnimationFrame(s.raf);
+  try { if (s.audio) { s.audio.pause(); } s.stream.getTracks().forEach(t => t.stop()); s.ctx.close(); } catch (e) {}
+  S = null;
+  $('btnStop').disabled = true; $('btnDemo').disabled = $('btnFile').disabled = false;
+  const ls = s.lines.filter(l => !l.rest && l.frames);
+  let hit = 0, cmp = 0, tot = 0;
+  const rows = ls.map(l => {
+    hit += l.hit; cmp += l.cmp;
+    const cov = l.voiced / l.frames, acc = l.cmp ? l.hit / l.cmp : 0;
+    const sc = Math.round(100 * (0.4 * cov + 0.6 * acc)); tot += sc;
+    return '<tr><td>' + l.text.replace(/</g, '&lt;') + '</td><td>' + Math.round(cov * 100) + '%</td><td>' + Math.round(acc * 100) + '%</td><td><b>' + sc + '</b></td></tr>';
+  });
+  $('rTotal').textContent = s.points + ' pts';
+  $('rSum').textContent = 'Accuracy ' + (cmp ? Math.round(100 * hit / cmp) : 0) + '% · best streak ' + s.best +
+    ' · avg line score ' + (ls.length ? Math.round(tot / ls.length) : 0);
+  $('rTable').innerHTML = '<tr><th>Line</th><th>Cover</th><th>Acc</th><th>Score</th></tr>' + rows.join('');
+  $('results').style.display = 'block';
+  $('results').scrollIntoView();
+}
+
+$('btnDemo').onclick = () => start('demo');
+$('btnFile').onclick = () => start('file');
+$('btnStop').onclick = finish;
+</script>
+</body>
+</html>
