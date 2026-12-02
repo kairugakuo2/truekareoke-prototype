@@ -22,6 +22,9 @@ button{flex:1;font-size:18px;font-weight:700;padding:16px 8px;border:0;border-ra
 button.demo{background:#7a4cf0}
 button.stop{background:#c0392b}
 button:disabled{opacity:.35}
+select{width:100%;font-size:17px;padding:12px 8px;border-radius:10px;border:1px solid #333;background:#171a22;color:#e8eaf0}
+#songTitle{text-align:center;font-weight:700;color:#b9a2ff;font-size:15px;overflow-wrap:anywhere}
+#rTitle{overflow-wrap:anywhere}
 #msg{color:#ff9b6b;min-height:1.2em;font-size:14px;margin:4px 0}
 #stage{display:none}
 #lyrics{text-align:center;padding:8px 0;min-height:150px}
@@ -64,14 +67,16 @@ td:first-child,th:first-child{text-align:left;overflow-wrap:anywhere}
 <input type="range" id="lat" min="0" max="400" step="10" value="100">
 </details>
 
+<div class="row"><select id="songPick" aria-label="Built-in song"></select></div>
 <div class="row">
-  <button class="demo" id="btnDemo">Start demo</button>
+  <button class="demo" id="btnDemo">Sing this song</button>
   <button id="btnFile">Start my song</button>
 </div>
 <div class="row"><button class="stop" id="btnStop" disabled>Stop</button></div>
 <div id="msg"></div>
 
 <div id="stage">
+  <div id="songTitle"></div>
   <div id="lyrics"><div id="lprev"></div><div id="lcur"></div><div id="lnext"></div></div>
   <canvas id="lane"></canvas>
   <div class="legend">grey = track pitch (rough — works best on vocal-forward songs; exact in demo) · green = you hitting · orange = you off. Y axis = note letter, octave ignored.</div>
@@ -80,7 +85,7 @@ td:first-child,th:first-child{text-align:left;overflow-wrap:anywhere}
 </div>
 
 <div id="results" class="card">
-  <h2>Results</h2>
+  <h2 id="rTitle">Results</h2>
   <div class="big" id="rTotal"></div>
   <p id="rSum" style="text-align:center"></p>
   <table id="rTable"></table>
@@ -152,23 +157,150 @@ function track(tr, gate, sr) {
   return { rms, midi };
 }
 
-// ---- demo song (original melody; notes as [midi, seconds])
-function buildDemo() {
-  const P = [
-    ['la la la, sing it with me', [[60,.5],[62,.5],[64,.8],[62,.5],[60,.5],[57,.5],[59,.5],[60,1]]],
-    ['na na na, hear the melody', [[64,.5],[65,.5],[67,.8],[65,.5],[64,.5],[62,.5],[60,.5],[62,1]]],
-    ['mm mm mm, humming in the night', [[57,.6],[60,.6],[64,.6],[60,.6],[62,.6],[59,.6],[57,1.2]]],
-    ['oh oh oh, up and over high', [[60,.4],[64,.4],[67,.8],[69,.8],[67,.4],[64,.4],[62,.5],[60,1]]],
-    ['la la la, hold it to the end', [[69,.5],[67,.5],[64,.8],[62,.5],[64,.5],[60,.5],[57,.5],[60,1.5]]],
-    ['la la la, one more time with me', [[64,.5],[62,.5],[60,.8],[62,.5],[64,.5],[67,.5],[64,.5],[60,1.5]]],
-  ];
-  let t = 2; const notes = [], lrc = [];
-  for (const [text, ns] of P) {
-    lrc.push('[' + String(Math.floor(t / 60)).padStart(2, '0') + ':' + (t % 60).toFixed(2).padStart(5, '0') + '] ' + text);
-    for (const [m, d] of ns) { notes.push({ s: t, e: t + d, m }); t += d; }
-    t += 1.5;
+// ---- song library (public-domain tunes; notes as [midi, beats], null midi = rest)
+const rep = (a, n) => Array.from({ length: n }, () => a).flat();
+const mel = (...p) => p; // readability helper
+const SONGS = [
+  { title: 'Happy Birthday', bpm: 100, beatsPerBar: 3, // key F, 3/4
+    phrases: (() => {
+      const L1 = { text: 'Happy birthday to you', notes: [[60,.75],[60,.25],[62,1],[60,1],[65,1],[64,2]] };
+      const L2 = { text: 'Happy birthday to you', notes: [[60,.75],[60,.25],[62,1],[60,1],[67,1],[65,2]] };
+      const L3 = { text: 'Happy birthday, dear singer', notes: [[60,.75],[60,.25],[72,1],[69,1],[65,1],[64,1],[62,1]] };
+      const L4 = { text: 'Happy birthday to you', notes: [[70,.75],[70,.25],[69,1],[65,1],[67,1],[65,3]] };
+      return [L1, L2, L3, L4, L1, L2, L3, L4];
+    })() },
+  { title: 'Twinkle Twinkle Little Star', bpm: 100, beatsPerBar: 4, // key F
+    phrases: (() => {
+      const A = { text: 'Twinkle, twinkle, little star', notes: [[65,1],[65,1],[72,1],[72,1],[74,1],[74,1],[72,2]] };
+      const B = { text: 'How I wonder what you are', notes: [[70,1],[70,1],[69,1],[69,1],[67,1],[67,1],[65,2]] };
+      const C = { text: 'Up above the world so high', notes: [[72,1],[72,1],[70,1],[70,1],[69,1],[69,1],[67,2]] };
+      const D = { text: 'Like a diamond in the sky', notes: [[72,1],[72,1],[70,1],[70,1],[69,1],[69,1],[67,2]] };
+      return [A, B, C, D, A, B];
+    })() },
+  { title: 'Jingle Bells (chorus)', bpm: 120, beatsPerBar: 4, // key A, 4/4
+    phrases: [
+      { text: 'Jingle bells, jingle bells, jingle all the way', notes: [[73,1],[73,1],[73,2],[73,1],[73,1],[73,2],[73,1],[76,1],[69,1.5],[71,.5],[73,3],[null,1]] },
+      { text: 'Oh what fun it is to ride in a one-horse open sleigh, hey!', notes: [[74,1],[74,1],[74,1.5],[74,.5],[74,1],[73,1],[73,1],[73,.5],[73,.5],[73,1],[71,1],[71,1],[73,1],[71,2],[76,2]] },
+      { text: 'Jingle bells, jingle bells, jingle all the way', notes: [[73,1],[73,1],[73,2],[73,1],[73,1],[73,2],[73,1],[76,1],[69,1.5],[71,.5],[73,3],[null,1]] },
+      { text: 'Oh what fun it is to ride in a one-horse open sleigh', notes: [[74,1],[74,1],[74,1.5],[74,.5],[74,1],[73,1],[73,1],[73,.5],[73,.5],[76,1],[76,1],[74,1],[71,1],[69,3],[null,1]] },
+    ] },
+  { title: 'Row, Row, Row Your Boat', bpm: 108, beatsPerBar: 3, // key D, 6/8 counted in quarters
+    phrases: (() => {
+      const m = [74,.5];
+      const V = [
+        { text: 'Row, row, row your boat', notes: [[62,1.5],[62,1.5],[62,1],[64,.5],[66,1.5]] },
+        { text: 'Gently down the stream', notes: [[66,1],[64,.5],[66,1],[67,.5],[69,1.5],[null,1.5]] },
+        { text: 'Merrily, merrily, merrily, merrily', notes: [[74,.5],[74,.5],[74,.5],[69,.5],[69,.5],[69,.5],[66,.5],[66,.5],[66,.5],[62,.5],[62,.5],[62,.5]] },
+        { text: 'Life is but a dream', notes: [[69,1],[67,.5],[66,1],[64,.5],[62,1.5],[null,1.5]] },
+      ];
+      return [...V, ...V];
+    })() },
+  { title: 'Mary Had a Little Lamb', bpm: 110, beatsPerBar: 4, // key F
+    phrases: (() => {
+      const mk = (t1, t2, t3, t4) => [
+        { text: t1, notes: [[69,1],[67,1],[65,1],[67,1],[69,1],[69,1],[69,2]] },
+        { text: t2, notes: [[67,1],[67,1],[67,2],[69,1],[72,1],[72,2]] },
+        { text: t3, notes: [[69,1],[67,1],[65,1],[67,1],[69,1],[69,1],[69,1]] },
+        { text: t4, notes: [[69,1],[67,1],[67,1],[69,1],[67,1],[65,4]] },
+      ];
+      return [...mk('Mary had a little lamb', 'Little lamb, little lamb', 'Mary had a little lamb', 'Its fleece was white as snow'),
+              ...mk('And everywhere that Mary went', 'Mary went, Mary went', 'Everywhere that Mary went', 'The lamb was sure to go')];
+    })() },
+  { title: 'Old MacDonald Had a Farm', bpm: 112, beatsPerBar: 4, // key F
+    phrases: (() => {
+      const verse = animal => [
+        { text: 'Old MacDonald had a farm', notes: [[65,1],[65,1],[65,1],[72,1],[74,1],[74,1],[72,2]] },
+        { text: 'E-I-E-I-O', notes: [[69,1],[69,1],[67,1],[67,1],[65,4]] },
+        { text: 'And on his farm he had a ' + animal, notes: [[65,.5],[65,.5],[65,1],[72,1],[74,1],[74,1],[72,2]] },
+        { text: 'E-I-E-I-O', notes: [[69,1],[69,1],[67,1],[67,1],[65,4]] },
+      ];
+      return [...verse('cow'), ...verse('pig')];
+    })() },
+  { title: 'Amazing Grace', bpm: 80, beatsPerBar: 3, // key G, 3/4
+    phrases: [
+      { text: 'Amazing grace, how sweet the sound', notes: [[62,1],[67,2],[71,.5],[67,.5],[71,2],[69,1],[67,2],[64,1],[62,2]] },
+      { text: 'That saved a wretch like me', notes: [[62,1],[67,2],[71,.5],[67,.5],[71,2],[69,1],[74,5]] },
+      { text: 'I once was lost, but now am found', notes: [[71,1],[74,2],[71,.5],[67,.5],[71,2],[69,1],[67,2],[64,1],[62,2]] },
+      { text: 'Was blind, but now I see', notes: [[62,1],[67,2],[71,.5],[67,.5],[71,2],[69,1],[67,4]] },
+    ] },
+  { title: 'We Wish You a Merry Christmas', bpm: 112, beatsPerBar: 3, // key G, 3/4
+    phrases: (() => {
+      const P = [
+        { text: 'We wish you a Merry Christmas', notes: [[62,1],[67,1],[67,.5],[69,.5],[67,.5],[66,.5],[64,1],[64,1]] },
+        { text: 'We wish you a Merry Christmas', notes: [[64,1],[69,1],[69,.5],[71,.5],[69,.5],[67,.5],[66,1],[62,1]] },
+        { text: 'We wish you a Merry Christmas', notes: [[62,1],[71,1],[71,.5],[72,.5],[71,.5],[69,.5],[67,1],[64,1]] },
+        { text: 'And a Happy New Year', notes: [[62,.5],[62,.5],[64,1],[69,1],[66,1],[67,3]] },
+      ];
+      return [...P, ...P];
+    })() },
+  { title: 'When the Saints Go Marching In', bpm: 108, beatsPerBar: 4, // key F
+    phrases: (() => {
+      const P = [
+        { text: 'Oh when the saints', notes: [[65,.5],[69,.5],[70,.5],[72,2],[null,.5]] },
+        { text: 'Oh when the saints', notes: [[65,.5],[69,.5],[70,.5],[72,2],[null,.5]] },
+        { text: 'Oh when the saints go marching in', notes: [[65,.5],[69,.5],[70,.5],[72,1],[69,1],[65,1],[69,1],[67,2],[null,1]] },
+        { text: 'Oh Lord, I want to be in that number', notes: [[69,.5],[67,.5],[65,1.5],[65,.5],[69,1],[72,.5],[72,.5],[72,.5],[70,1.5],[null,1]] },
+        { text: 'When the saints go marching in', notes: [[69,.5],[70,.5],[72,1],[69,1],[65,1],[67,1],[65,2],[null,1]] },
+      ];
+      return [...P, ...P];
+    })() },
+  { title: 'Silent Night', bpm: 76, beatsPerBar: 3, // key Bb, 6/8 counted in quarters
+    phrases: [
+      { text: 'Silent night, holy night', notes: [[65,.75],[67,.25],[65,.5],[62,1.5],[65,.75],[67,.25],[65,.5],[62,1.5]] },
+      { text: 'All is calm, all is bright', notes: [[72,1],[72,.5],[69,1.5],[70,1],[70,.5],[65,1.5]] },
+      { text: 'Round yon Virgin, Mother and Child', notes: [[67,1],[67,.5],[70,.75],[69,.25],[67,.5],[65,.75],[67,.25],[65,.5],[62,1.5]] },
+      { text: 'Holy Infant, so tender and mild', notes: [[67,1],[67,.5],[70,.75],[69,.25],[67,.5],[65,.75],[67,.25],[65,.5],[62,1.5]] },
+      { text: 'Sleep in heavenly peace', notes: [[72,1],[72,.5],[75,.75],[72,.25],[69,.5],[70,1.5],[74,1.5]] },
+      { text: 'Sleep in heavenly peace', notes: [[70,.75],[65,.25],[62,.5],[65,.75],[63,.25],[60,.5],[58,3]] },
+    ] },
+  { title: 'Auld Lang Syne', bpm: 104, beatsPerBar: 4, // key Eb
+    phrases: [
+      { text: 'Should auld acquaintance be forgot', notes: [[58,1],[63,1.5],[62,.5],[63,1],[67,1],[65,1.5],[63,.5],[65,1]] },
+      { text: 'And never brought to mind?', notes: [[67,.5],[65,.5],[63,1.5],[63,.5],[67,1],[70,1],[72,3]] },
+      { text: 'Should auld acquaintance be forgot', notes: [[72,1],[70,1.5],[67,.5],[67,1],[63,1],[65,1.5],[63,.5],[65,1]] },
+      { text: 'And days of auld lang syne?', notes: [[67,.5],[65,.5],[63,1.5],[60,.5],[60,1],[58,1],[63,3]] },
+      { text: 'For auld lang syne, my dear,', notes: [[72,1],[70,1.5],[67,.5],[67,1],[63,1],[65,1.5],[63,.5],[65,1],[72,1]] },
+      { text: 'For auld lang syne,', notes: [[70,1.5],[67,.5],[67,1],[70,1],[72,3]] },
+      { text: 'We\'ll take a cup of kindness yet,', notes: [[72,1],[70,1.5],[67,.5],[67,1],[63,1],[65,1.5],[63,.5],[65,1]] },
+      { text: 'For auld lang syne', notes: [[67,.5],[65,.5],[63,1.5],[60,.5],[60,1],[58,1],[63,3]] },
+    ] },
+  { title: 'Warm-up (la la la)', bpm: 120, beatsPerBar: 4, // original melody
+    phrases: [
+      { text: 'la la la, sing it with me', notes: [[60,1],[62,1],[64,1.6],[62,1],[60,1],[57,1],[59,1],[60,2],[null,3]] },
+      { text: 'na na na, hear the melody', notes: [[64,1],[65,1],[67,1.6],[65,1],[64,1],[62,1],[60,1],[62,2],[null,3]] },
+      { text: 'mm mm mm, humming in the night', notes: [[57,1.2],[60,1.2],[64,1.2],[60,1.2],[62,1.2],[59,1.2],[57,2.4],[null,3]] },
+      { text: 'oh oh oh, up and over high', notes: [[60,.8],[64,.8],[67,1.6],[69,1.6],[67,.8],[64,.8],[62,1],[60,2],[null,3]] },
+      { text: 'la la la, hold it to the end', notes: [[69,1],[67,1],[64,1.6],[62,1],[64,1],[60,1],[57,1],[60,3],[null,3]] },
+      { text: 'la la la, one more time with me', notes: [[64,1],[62,1],[60,1.6],[62,1],[64,1],[67,1],[64,1],[60,3]] },
+    ] },
+];
+
+function lrcStamp(t) {
+  const cs = Math.round(t * 100), mm = Math.floor(cs / 6000), ss = (cs % 6000) / 100;
+  return '[' + String(mm).padStart(2, '0') + ':' + ss.toFixed(2).padStart(5, '0') + ']';
+}
+
+// Builds {notes, lrc, duration, clicks} from a SONGS entry. Times are seconds from t0.
+function buildSong(song) {
+  const spb = 60 / song.bpm, bpb = song.beatsPerBar || 4;
+  const first = 2 + bpb * spb;                       // first note after a count-in of bpb clicks
+  const clicks = [];
+  for (let i = 0; i < bpb; i++) clicks.push({ t: first - (bpb - i) * spb, accent: i === 0 });
+  const flat = [];                                    // items in order, to detect repeated pitches
+  song.phrases.forEach((ph, pi) => ph.notes.forEach(([m, d]) => flat.push({ m, d, pi })));
+  let t = first, k = 0;
+  const notes = [], lrc = [], seen = new Set();
+  for (const it of flat) {
+    if (!seen.has(it.pi)) { seen.add(it.pi); lrc.push(lrcStamp(t) + ' ' + song.phrases[it.pi].text); }
+    const len = it.d * spb;
+    if (it.m != null) {
+      const next = flat[k + 1];
+      const gap = next && next.m === it.m ? 0.03 : 0;  // tiny gap so repeated notes are audible
+      notes.push({ s: t, e: t + len - gap, m: it.m });
+    }
+    t += len; k++;
   }
-  return { notes, lrc: lrc.join('\n'), duration: t };
+  return { notes, lrc: lrc.join('\n'), duration: t + 1, clicks };
 }
 
 // ---- session
@@ -178,11 +310,12 @@ async function start(mode) {
   msg(''); $('results').style.display = 'none';
   if (S) return;
   let lrcSrc, audioUrl, demo;
-  if (mode === 'demo') { demo = buildDemo(); lrcSrc = demo.lrc; }
+  let title;
+  if (mode === 'demo') { const song = SONGS[$('songPick').selectedIndex]; demo = buildSong(song); lrcSrc = demo.lrc; title = song.title; }
   else {
     const f = $('audioFile').files[0];
-    if (!f) return msg('Pick an audio file first (or use the demo).');
-    audioUrl = URL.createObjectURL(f); lrcSrc = $('lrcText').value;
+    if (!f) return msg('Pick an audio file first (or pick a built-in song).');
+    audioUrl = URL.createObjectURL(f); lrcSrc = $('lrcText').value; title = f.name;
   }
   const lines = parseLRC(lrcSrc);
   if (!lines.length) return msg('No LRC lines found (need [mm:ss.xx] text).');
@@ -208,11 +341,17 @@ async function start(mode) {
 
   const micAn = ctx.createAnalyser(); micAn.fftSize = 2048;
   ctx.createMediaStreamSource(stream).connect(micAn); // NOT connected to output (no feedback)
-  S = { ctx, stream, mic: makeTracker(micAn), lines, hist: [], trail: [], last: 0, idx: -2,
+  S = { ctx, stream, title, mic: makeTracker(micAn), lines, hist: [], trail: [], last: 0, idx: -2,
         points: 0, streak: 0, best: 0, ended: false };
 
   if (demo) {
     const t0 = ctx.currentTime + 0.3;
+    for (const c of demo.clicks) { // count-in: soft clicks, not part of demo.notes (no reference pitch)
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'square'; o.frequency.value = c.accent ? 1500 : 1000;
+      g.gain.setValueAtTime(0.1, t0 + c.t); g.gain.exponentialRampToValueAtTime(0.001, t0 + c.t + 0.05);
+      o.connect(g).connect(ctx.destination); o.start(t0 + c.t); o.stop(t0 + c.t + 0.06);
+    }
     for (const n of demo.notes) {
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.type = 'triangle'; o.frequency.value = hzOf(n.m);
@@ -235,8 +374,8 @@ async function start(mode) {
     try { await playP; } catch (e) { msg('Audio play failed: ' + e.message); finish(); return; }
   }
 
-  $('stage').style.display = 'block';
-  $('btnStop').disabled = false; $('btnDemo').disabled = $('btnFile').disabled = true;
+  $('stage').style.display = 'block'; $('songTitle').textContent = title;
+  $('btnStop').disabled = false; $('btnDemo').disabled = $('btnFile').disabled = $('songPick').disabled = true;
   const cv = $('lane'), dpr = window.devicePixelRatio || 1;
   cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
   $('score').textContent = '0'; $('streak').textContent = 'streak 0';
@@ -310,7 +449,8 @@ function finish() {
   const s = S; cancelAnimationFrame(s.raf);
   try { if (s.audio) { s.audio.pause(); } s.stream.getTracks().forEach(t => t.stop()); s.ctx.close(); } catch (e) {}
   S = null;
-  $('btnStop').disabled = true; $('btnDemo').disabled = $('btnFile').disabled = false;
+  $('btnStop').disabled = true; $('btnDemo').disabled = $('btnFile').disabled = $('songPick').disabled = false;
+  $('rTitle').textContent = 'Results — ' + s.title;
   const ls = s.lines.filter(l => !l.rest && l.frames);
   let hit = 0, cmp = 0, tot = 0;
   const rows = ls.map(l => {
@@ -327,6 +467,7 @@ function finish() {
   $('results').scrollIntoView();
 }
 
+SONGS.forEach((s, i) => { const o = document.createElement('option'); o.value = i; o.textContent = s.title; $('songPick').appendChild(o); });
 $('btnDemo').onclick = () => start('demo');
 $('btnFile').onclick = () => start('file');
 $('btnStop').onclick = finish;
